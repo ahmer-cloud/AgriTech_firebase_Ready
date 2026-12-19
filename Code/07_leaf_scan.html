@@ -4,10 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AgriTech - AI Leaf Scan</title>
-    
+
     <!-- Google Fonts -->
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    
+
+    <!-- TensorFlow.js (runs the trained leaf model inside the browser) -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+
     <style>
         :root {
             --primary-green: #2D6A4F;
@@ -282,6 +285,11 @@
             cursor: pointer;
         }
 
+        .btn-primary:disabled {
+            opacity: 0.6;
+            cursor: wait;
+        }
+
         /* Result Section (Hidden initially) */
         .result-card {
             background: var(--card-bg);
@@ -298,6 +306,13 @@
             display: flex;
             justify-content: space-between;
             align-items: center;
+            gap: 0.6rem;
+        }
+
+        .result-header h3 {
+            font-size: 1rem;
+            color: #fff;
+            line-height: 1.3;
         }
 
         .disease-badge {
@@ -308,6 +323,22 @@
             border-radius: 20px;
             font-size: 0.75rem;
             font-weight: 700;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+
+        /* Healthy leaf */
+        .disease-badge.ok {
+            background: rgba(82, 183, 136, 0.2);
+            border-color: var(--accent-green);
+            color: var(--accent-green);
+        }
+
+        /* Model is not sure */
+        .disease-badge.warn {
+            background: rgba(255, 209, 102, 0.2);
+            border-color: #FFD166;
+            color: #FFD166;
         }
 
         .remedy-box {
@@ -318,12 +349,49 @@
             line-height: 1.4;
             color: var(--text-muted);
         }
+
+        .crop-pick {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.8rem;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+        }
+
+        .crop-pick select {
+            flex: 1;
+            padding: 0.6rem 0.8rem;
+            background: rgba(0, 0, 0, 0.35);
+            border: 1px solid var(--card-border);
+            border-radius: 12px;
+            color: #fff;
+            font-size: 0.85rem;
+            font-weight: 600;
+            outline: none;
+        }
+
+        .crop-pick select option { background: #17251C; color: #fff; }
+
+        .alt-line {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            line-height: 1.4;
+        }
+
+        .disclaimer-line {
+            font-size: 0.7rem;
+            color: var(--text-muted);
+            opacity: 0.8;
+            line-height: 1.4;
+        }
     </style>
 </head>
 <body>
 
     <div class="container">
-        
+
           <!-- Top Navigation (Goes back to exact previous page) -->
         <div class="top-nav">
             <button type="button" class="back-btn" onclick="goBack()" title="Go Back">
@@ -355,11 +423,22 @@
     <input type="file" id="fileInput" class="upload-input" accept="image/*" onchange="previewImage(event)">
     <canvas id="captureCanvas" style="display:none;"></canvas>
 
+    <div class="crop-pick">
+        <label for="cropSelect">Crop (فصل)</label>
+        <select id="cropSelect">
+            <option value="Auto">Auto (all crops)</option>
+            <option value="Wheat">Wheat (گندم)</option>
+            <option value="Cotton">Cotton (کپاس)</option>
+            <option value="Maize">Maize (مکئی)</option>
+            <option value="Sugarcane">Sugarcane (گنا)</option>
+        </select>
+    </div>
+
     <div class="action-btns" style="flex-direction:column; gap:0.6rem;">
         <button class="btn-primary" type="button" style="width:100%; padding:0.9rem;" onclick="startLiveCamera()">📸 Scan Live Camera</button>
         <div style="display:flex; gap:0.6rem; width:100%;">
             <button class="btn-secondary" type="button" onclick="document.getElementById('fileInput').click()">Gallery</button>
-            <button class="btn-primary" type="button" onclick="simulateScan()">Scan Leaf</button>
+            <button class="btn-primary" type="button" id="scanBtn" onclick="scanLeaf()">Scan Leaf</button>
         </div>
     </div>
 </div>
@@ -367,13 +446,15 @@
        <!-- Scan Output Card -->
         <div class="result-card" id="resultCard">
             <div class="result-header">
-                <h3 style="font-size: 1rem; color: #fff;">Wheat Leaf Rust (پتے کا زنگ)</h3>
-                <span class="disease-badge">94% Match</span>
+                <h3 id="resultTitle">Result</h3>
+                <span class="disease-badge" id="resultBadge">--</span>
             </div>
             <div class="remedy-box">
-                <strong style="color: var(--accent-green); display: block; margin-bottom: 0.3rem;">Recommended Cure:</strong>
-                Apply Propiconazole 25% EC spray (200ml per acre). Ensure proper field drainage to prevent fungal spread.
+                <strong id="cureLabel" style="color: var(--accent-green); display: block; margin-bottom: 0.3rem;">Recommended Cure:</strong>
+                <span id="cureText"></span>
             </div>
+            <p class="alt-line" id="altLine"></p>
+            <p class="disclaimer-line">AI estimate from one photo. Confirm with your local agriculture officer before spraying anything.</p>
             <!-- Refined Ask AgriVoice AI Button -->
             <button type="button" id="askAiBtn" onclick="goToAgriVoiceWithImage()" style="
                 width: 100%;
@@ -427,6 +508,208 @@
         let hasImage = false;
         let videoStream = null;
         let capturedImageDataUrl = null;
+        let lastResultName = '';
+        let scanning = false;
+
+        // ---------------------------------------------------------------
+        // AI model (TensorFlow.js graph model, trained on 21 leaf classes)
+        // Files live in the Code/model/ folder next to this page.
+        // ---------------------------------------------------------------
+        const MODEL_URL = 'model/model.json';
+        const LABELS_URL = 'model/labels.json';
+        const CONFIDENCE_THRESHOLD = 0.6; // below this we say "not sure"
+
+        let leafModel = null;
+        let leafLabels = [];
+        let modelLoading = null;
+
+        // Plain-language info for every class the model knows.
+        // No spray doses on purpose: those depend on the product label.
+        const DISEASE_INFO = {
+            Cotton_Bacterial_Blight: {
+                en: 'Cotton Bacterial Blight', ur: 'کپاس کا بیکٹیریل بلائٹ',
+                tip: 'Remove and destroy badly infected leaves, avoid overhead irrigation, and use certified disease-free seed next season. Ask your agriculture officer about a copper-based spray.'
+            },
+            Cotton_Curl_Virus: {
+                en: 'Cotton Leaf Curl Virus', ur: 'کپاس کا پتا مروڑ وائرس',
+                tip: 'This virus is spread by whitefly. Control whitefly, uproot badly affected plants early, and grow varieties your agriculture department recommends.'
+            },
+            Cotton_Healthy: {
+                en: 'Healthy Cotton Leaf', ur: 'صحت مند کپاس کا پتا', healthy: true,
+                tip: 'The leaf looks healthy. Keep checking every week, especially the underside of leaves for whitefly and jassids.'
+            },
+            Cotton_Herbicide_Damage: {
+                en: 'Cotton Herbicide Damage', ur: 'جڑی بوٹی مار زہر کا نقصان',
+                tip: 'Likely caused by spray drift or a wrong herbicide dose. Avoid spraying in windy weather and rinse sprayer tanks well. Mild damage often recovers with new growth.'
+            },
+            Cotton_Leaf_Hopper_Jassids: {
+                en: 'Cotton Jassids (Leaf Hopper)', ur: 'کپاس کا سبز تیلا',
+                tip: 'Look under leaves for small green hoppers. Neem-based spray can help early on; use an insecticide recommended by your agriculture department only if numbers are high.'
+            },
+            Cotton_Leaf_Redding: {
+                en: 'Cotton Leaf Reddening', ur: 'کپاس کے پتوں کا سرخ ہونا',
+                tip: 'Often linked to nutrient shortage, water stress or sucking pests. Check irrigation and soil nutrients, and inspect for pests before spraying anything.'
+            },
+            Cotton_Leaf_Variegation: {
+                en: 'Cotton Leaf Variegation', ur: 'کپاس کے پتوں کی رنگت میں فرق',
+                tip: 'Uneven leaf colour can have several causes. Compare with nearby plants, look for pests and virus signs, and show a sample to your agriculture officer.'
+            },
+            Maize_Blight: {
+                en: 'Maize Leaf Blight', ur: 'مکئی کا جھلساؤ',
+                tip: 'Remove crop residue, rotate crops, and plant resistant hybrids. If it spreads fast, ask your agriculture officer about a suitable fungicide.'
+            },
+            Maize_Common_Rust: {
+                en: 'Maize Common Rust', ur: 'مکئی کا عام زنگ',
+                tip: 'Small brown-orange pustules on both leaf sides. A fungicide may be needed if infection starts early and spreads. Use resistant hybrids next season.'
+            },
+            Maize_Gray_Leaf_Spot: {
+                en: 'Maize Gray Leaf Spot', ur: 'مکئی کا گرے لیف اسپاٹ',
+                tip: 'Long grey-brown rectangular spots. Rotate crops, bury residue, avoid dense planting. This is easy to confuse with blight, so confirm with an expert.'
+            },
+            Maize_Healthy: {
+                en: 'Healthy Maize Leaf', ur: 'صحت مند مکئی کا پتا', healthy: true,
+                tip: 'The leaf looks healthy. Keep checking regularly, especially after rain or humid weather.'
+            },
+            Sugarcane_Healthy: {
+                en: 'Healthy Sugarcane Leaf', ur: 'صحت مند گنے کا پتا', healthy: true,
+                tip: 'The leaf looks healthy. Keep monitoring, and use disease-free seed cane for the next planting.'
+            },
+            Sugarcane_Mosaic: {
+                en: 'Sugarcane Mosaic', ur: 'گنے کا موزیک وائرس',
+                tip: 'A virus spread by aphids and infected seed cane. Use disease-free setts, remove infected clumps and control aphids.'
+            },
+            Sugarcane_Red_Rot: {
+                en: 'Sugarcane Red Rot', ur: 'گنے کی ریڈ راٹ (لال سڑن)',
+                tip: 'A serious stalk disease. Remove and burn infected clumps, never use setts from affected fields, plant resistant varieties and inform your agriculture officer.'
+            },
+            Sugarcane_Rust: {
+                en: 'Sugarcane Rust', ur: 'گنے کا زنگ',
+                tip: 'Rust-coloured pustules on leaves. Use resistant varieties, avoid too much nitrogen, and ask about a fungicide if it is severe on young crop.'
+            },
+            Sugarcane_Yellow: {
+                en: 'Sugarcane Yellow Leaf', ur: 'گنے کا پیلا پن',
+                tip: 'Yellowing can come from a virus, nutrient shortage or water stress. Check drainage and nutrients, and have an expert confirm the cause.'
+            },
+            Wheat_Brown_Rust: {
+                en: 'Wheat Brown Rust', ur: 'گندم کا بھورا زنگ',
+                tip: 'Orange-brown pustules on leaves. Spray a recommended fungicide (for example propiconazole) as per the label at the first signs, and grow resistant varieties next season.'
+            },
+            Wheat_Healthy: {
+                en: 'Healthy Wheat Leaf', ur: 'صحت مند گندم کا پتا', healthy: true,
+                tip: 'The leaf looks healthy. Keep checking, especially in cool humid weather when rust spreads fast.'
+            },
+            Wheat_Loose_Smut: {
+                en: 'Wheat Loose Smut', ur: 'گندم کی کانگیاری',
+                tip: 'This is carried in the seed and shows at heading, so it cannot be cured in the standing crop. Carefully bag and remove smutted heads, and treat seed with a recommended fungicide next season.'
+            },
+            Wheat_Septoria: {
+                en: 'Wheat Septoria Leaf Blotch', ur: 'گندم کا سیپٹوریا',
+                tip: 'Brown blotches that spread upward. Rotate crops and use resistant varieties. If it reaches the upper leaves, ask your agriculture officer about a fungicide.'
+            },
+            Wheat_Yellow_Rust: {
+                en: 'Wheat Yellow Rust', ur: 'گندم کا پیلا زنگ',
+                tip: 'Yellow stripes on leaves. It spreads fast in cool humid weather, so spray a recommended fungicide (for example propiconazole) as per the label without delay.'
+            }
+        };
+
+        function getInfo(label) {
+            const known = DISEASE_INFO[label];
+            if (known) return known;
+            return {
+                en: String(label || 'Unknown').replace(/_/g, ' '),
+                ur: '',
+                tip: 'Please show this leaf to your local agriculture officer.'
+            };
+        }
+
+        function displayName(info) {
+            return info.ur ? (info.en + ' (' + info.ur + ')') : info.en;
+        }
+
+        function loadLeafModel() {
+            if (modelLoading) return modelLoading;
+            modelLoading = (async () => {
+                const results = await Promise.all([
+                    tf.loadGraphModel(MODEL_URL),
+                    fetch(LABELS_URL).then(r => {
+                        if (!r.ok) throw new Error('labels.json not found');
+                        return r.json();
+                    })
+                ]);
+                const model = results[0];
+                // Warm-up run so the first real scan is fast
+                tf.tidy(() => { model.predict(tf.zeros([1, 224, 224, 3])); });
+                leafModel = model;
+                leafLabels = results[1];
+                return model;
+            })();
+            modelLoading.catch(() => { modelLoading = null; });
+            return modelLoading;
+        }
+
+        // Returns { top: [{label, p}, ...top 3], cropMass }
+        // If a crop is chosen, only that crop's classes are considered and the
+        // probabilities are re-scaled inside the crop. cropMass is how much of the
+        // model's confidence was on that crop at all (low = photo may be another crop).
+        async function classifyImage(dataUrl, crop) {
+            await loadLeafModel();
+
+            const img = new Image();
+            img.src = dataUrl;
+            await img.decode();
+
+            // The model already rescales pixels inside, so we pass plain 0-255 values.
+            const probsTensor = tf.tidy(() => {
+                const x = tf.browser.fromPixels(img)
+                    .resizeBilinear([224, 224])
+                    .toFloat()
+                    .expandDims(0);
+                return leafModel.predict(x);
+            });
+
+            const probs = await probsTensor.data();
+            probsTensor.dispose();
+
+            let items = Array.from(probs).map((p, i) => ({ label: leafLabels[i], p: p }));
+            let cropMass = 1;
+
+            if (crop && crop !== 'Auto') {
+                const inCrop = items.filter(it => String(it.label).indexOf(crop + '_') === 0);
+                if (inCrop.length > 0) {
+                    cropMass = inCrop.reduce((sum, it) => sum + it.p, 0);
+                    const total = cropMass || 1;
+                    items = inCrop.map(it => ({ label: it.label, p: it.p / total }));
+                }
+            }
+
+            items.sort((a, b) => b.p - a.p);
+            return { top: items.slice(0, 3), cropMass: cropMass };
+        }
+
+        function getSelectedCrop() {
+            const el = document.getElementById('cropSelect');
+            return el ? el.value : 'Auto';
+        }
+
+        // Pre-select the crop the farmer already chose in the app
+        function initCropSelect() {
+            const el = document.getElementById('cropSelect');
+            if (!el) return;
+            let saved = 'Auto';
+            try { saved = localStorage.getItem('selectedCrop') || 'Auto'; } catch (e) {}
+            const known = ['Wheat', 'Cotton', 'Maize', 'Sugarcane'];
+            el.value = known.indexOf(saved) !== -1 ? saved : 'Auto';
+        }
+        window.addEventListener('DOMContentLoaded', initCropSelect);
+
+        // Start loading the model in the background as soon as the page opens
+        window.addEventListener('load', () => {
+            loadLeafModel().catch(err => console.warn('Model preload failed:', err));
+        });
+
+        // ---------------------------------------------------------------
+        // Photo handling
+        // ---------------------------------------------------------------
 
         // Shrinks whatever photo was picked/captured down to a small JPEG
         // before we ever hold onto it — keeps it well under sessionStorage
@@ -466,7 +749,7 @@
 
         // Grabs a single still frame from the live camera feed — used the
         // moment "Scan Leaf" is pressed while the live camera is active, so
-        // a real photo (not just a video stream) can be handed to AgriVoice.
+        // a real photo (not just a video stream) can be analysed and handed to AgriVoice.
         function captureFrameFromCamera() {
             const video = document.getElementById('webcam');
             const canvas = document.getElementById('captureCanvas');
@@ -490,12 +773,16 @@
             const statusText = document.getElementById('uploadStatus');
 
             try {
-                videoStream = await navigator.mediaDevices.getUserMedia({ 
-                    video: { facingMode: 'environment' } 
+                videoStream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'environment' }
                 });
                 video.srcObject = videoStream;
                 container.style.display = 'block';
                 dropZone.style.display = 'none';
+                // A new live session replaces any older photo
+                capturedImageDataUrl = null;
+                dropZone.classList.remove('has-photo');
+                document.getElementById('resultCard').style.display = 'none';
                 hasImage = true;
                 statusText.innerText = "Live camera active";
                 statusText.style.color = "var(--accent-green)";
@@ -528,6 +815,7 @@
                 stopVideoStream();
                 container.style.display = 'none';
                 dropZone.style.display = 'flex';
+                document.getElementById('resultCard').style.display = 'none';
                 statusText.innerText = "Loading photo...";
                 statusText.style.color = "var(--accent-green)";
 
@@ -549,9 +837,71 @@
             }
         }
 
-        function simulateScan() {
+        // ---------------------------------------------------------------
+        // Scan + show result
+        // ---------------------------------------------------------------
+        function showResult(top, cropMass, crop) {
+            const resultCard = document.getElementById('resultCard');
+            const titleEl = document.getElementById('resultTitle');
+            const badgeEl = document.getElementById('resultBadge');
+            const cureLabel = document.getElementById('cureLabel');
+            const cureText = document.getElementById('cureText');
+            const altLine = document.getElementById('altLine');
+
+            const best = top[0];
+            const info = getInfo(best.label);
+            const pct = Math.round(best.p * 100);
+            const sure = best.p >= CONFIDENCE_THRESHOLD;
+
+            badgeEl.className = 'disease-badge';
+
+            const wrongCrop = crop !== 'Auto' && cropMass < 0.2;
+
+            if (wrongCrop) {
+                titleEl.textContent = 'Not sure (واضح نتیجہ نہیں)';
+                badgeEl.textContent = 'Check crop';
+                badgeEl.classList.add('warn');
+                cureLabel.textContent = 'Check the crop:';
+                cureText.textContent = 'This photo does not look like a ' + crop + ' leaf. Choose the right crop above, or pick Auto, then scan again.';
+                lastResultName = 'Not sure (crop mismatch)';
+            } else if (!sure) {
+                titleEl.textContent = 'Not sure (واضح نتیجہ نہیں)';
+                badgeEl.textContent = pct + '% • Low confidence';
+                badgeEl.classList.add('warn');
+                cureLabel.textContent = 'Try again:';
+                cureText.textContent = 'Take a close, sharp photo of one leaf in good daylight, with the leaf filling most of the frame, then scan again.';
+                lastResultName = 'Not sure (low confidence)';
+            } else if (info.healthy) {
+                titleEl.textContent = displayName(info);
+                badgeEl.textContent = pct + '% Match';
+                badgeEl.classList.add('ok');
+                cureLabel.textContent = 'Status:';
+                cureText.textContent = info.tip;
+                lastResultName = displayName(info);
+            } else {
+                titleEl.textContent = displayName(info);
+                badgeEl.textContent = pct + '% Match';
+                cureLabel.textContent = 'Recommended Cure:';
+                cureText.textContent = info.tip;
+                lastResultName = displayName(info);
+            }
+
+            const others = top.slice(1).map(t => getInfo(t.label).en + ' (' + Math.round(t.p * 100) + '%)');
+            const scope = crop !== 'Auto' ? ('Checked against ' + crop + ' diseases. ') : '';
+            altLine.textContent = scope + (others.length ? ('Other possibilities: ' + others.join(', ')) : '');
+
+            resultCard.style.display = 'flex';
+            resultCard.classList.remove('pop-in');
+            void resultCard.offsetWidth; // restart animation if scanning twice
+            resultCard.classList.add('pop-in');
+        }
+
+        async function scanLeaf() {
+            if (scanning) return;
+
             const resultCard = document.getElementById('resultCard');
             const statusText = document.getElementById('uploadStatus');
+            const scanBtn = document.getElementById('scanBtn');
 
             if (!hasImage) {
                 resultCard.style.display = 'none';
@@ -560,35 +910,47 @@
                 return;
             }
 
-            // If we're scanning straight from the live camera, grab a still
-            // frame now so there's an actual photo to carry forward — up to
-            // this point it's just been a live video stream. Swap the live
-            // feed box out for the viewfinder showing that captured still.
-            if (videoStream && !capturedImageDataUrl) {
+            // If the live camera is on, grab a fresh still frame right now.
+            // Swap the live feed box out for the viewfinder showing that still.
+            if (videoStream) {
                 capturedImageDataUrl = captureFrameFromCamera();
                 document.getElementById('cameraContainer').style.display = 'none';
                 document.getElementById('dropZone').style.display = 'flex';
                 showPickedPhoto(capturedImageDataUrl);
             }
 
+            if (!capturedImageDataUrl) {
+                statusText.innerText = "Photo is still loading. Please wait a moment and try again.";
+                statusText.style.color = "#FFD166";
+                return;
+            }
+
+            scanning = true;
+            scanBtn.disabled = true;
             statusText.innerText = "Analyzing leaf pattern...";
             statusText.style.color = "#FFD166";
 
-            setTimeout(() => {
-                // The live feed is no longer needed once analysis is running
+            try {
+                const crop = getSelectedCrop();
+                const out = await classifyImage(capturedImageDataUrl, crop);
+                // The live feed is no longer needed once analysis is done
                 stopVideoStream();
                 statusText.innerText = "Scan Complete!";
                 statusText.style.color = "var(--accent-green)";
-                resultCard.style.display = 'flex';
-                resultCard.classList.remove('pop-in');
-                void resultCard.offsetWidth; // restart animation if scanning twice
-                resultCard.classList.add('pop-in');
-            }, 1200);
+                showResult(out.top, out.cropMass, crop);
+            } catch (err) {
+                console.error('Scan failed:', err);
+                statusText.innerText = "AI model could not load. Open the site over https (or Live Server) and try again.";
+                statusText.style.color = "#EF4444";
+            } finally {
+                scanning = false;
+                scanBtn.disabled = false;
+            }
         }
 
         function goToAgriVoiceWithImage() {
             stopVideoStream();
-            sessionStorage.setItem('scannedDisease', 'Wheat Leaf Rust (پتے کا زنگ)');
+            sessionStorage.setItem('scannedDisease', lastResultName || 'Unknown');
             sessionStorage.setItem('hasScannedImage', 'true');
             if (capturedImageDataUrl) {
                 try {
@@ -612,6 +974,5 @@
         window.addEventListener('pagehide', stopVideoStream);
     </script>
     <script type="module" src="firebase-init.js"></script>
-    <script src="auth-guard.js"></script>
 </body>
 </html>
