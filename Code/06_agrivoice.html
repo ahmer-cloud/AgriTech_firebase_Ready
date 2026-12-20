@@ -723,6 +723,9 @@
 
     <!-- Front-End Script Logic -->
     <script>
+        /* =====================================================================
+           AgriVoice: real Urdu voice input + spoken replies (browser speech API)
+           ===================================================================== */
         const micBtn = document.getElementById('micBtn');
         const sendBtn = document.getElementById('sendBtn');
         const statusMsg = document.getElementById('statusMsg');
@@ -731,7 +734,27 @@
         const plusBtn = document.getElementById('plusBtn');
         const attachMenu = document.getElementById('attachMenu');
 
+        const IDLE_STATUS = "لکھ کر یا بول کر اپنا سوال پوچھیں";
+        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+        let recognition = null;
         let isListening = false;
+        let speaking = false;
+        let liveActive = false;
+        let liveMuted = false;
+        let lastVoiceError = '';
+        let urduVoice = null;
+        let noUrduVoiceWarned = false;
+
+        function setStatus(text, color) {
+            statusMsg.innerText = text;
+            statusMsg.style.color = color || 'var(--text-muted)';
+            const sub = document.getElementById('liveSubtitle');
+            if (liveActive && sub) {
+                sub.innerText = text;
+                sub.style.color = color || 'var(--accent-green)';
+            }
+        }
 
         /* ---------- Chat bubble helpers ---------- */
         function addMessage(text, sender, extraClass) {
@@ -809,35 +832,332 @@
             if (row) row.remove();
         }
 
-        function generateReply(queryText) {
-            if (queryText.startsWith('leaf-scan-result:')) {
-                const disease = queryText.replace('leaf-scan-result:', '').trim();
-                return `اسکین مکمل ہوگئی۔ تشخیص: ${disease}۔ متاثرہ پتوں کو فوری طور پر ہٹا دیں، متاثرہ حصے کو تلف کریں، اور تجویز کردہ فنجی سائیڈ کا اسپرے 3 دن کے اندر کریں۔ مزید سوال پوچھیں۔`;
-            } else if (queryText.includes('گندم')) {
-                return "آج لاہور منڈی میں گندم کا ریٹ 3,900 روپے فی من ہے۔";
-            } else if (queryText.includes('پانی')) {
-                return "مٹی میں نمی 68% ہے، آج فصل کو مزید پانی دینے کی ضرورت نہیں ہے۔";
-            } else if (queryText.includes('موسم')) {
-                return "آج کا درجہ حرارت 31 ڈگری سینٹی گریڈ ہے اور موسم بالکل صاف ہے۔";
-            } else {
-                return "جی، میں آپ کی بات سمجھ گیا۔ براہ کرم مزید تفصیل بتائیں تاکہ میں بہتر مشورہ دے سکوں۔";
+        /* ---------- Real weather (same weather.js the dashboard uses) ---------- */
+        let weatherScriptPromise = null;
+
+        function loadWeatherScript() {
+            if (typeof fetchAgriWeather === 'function') return Promise.resolve();
+            if (!weatherScriptPromise) {
+                weatherScriptPromise = new Promise((resolve, reject) => {
+                    const s = document.createElement('script');
+                    s.src = 'weather.js';
+                    s.onload = resolve;
+                    s.onerror = () => { weatherScriptPromise = null; reject(new Error('weather.js could not load')); };
+                    document.head.appendChild(s);
+                });
+            }
+            return weatherScriptPromise;
+        }
+
+        async function getWeatherNow() {
+            try {
+                await loadWeatherScript();
+                const w = await fetchAgriWeather();
+                return (w && w.current) ? w.current : null;
+            } catch (err) {
+                console.warn('Weather unavailable:', err);
+                return null;
             }
         }
 
-        function handleReply(queryText, extraClass) {
-            statusMsg.innerText = "پروسیسنگ ہو رہی ہے...";
+        const WX_UR = {
+            Clear: 'صاف', Clouds: 'ابر آلود', Rain: 'بارش', Drizzle: 'ہلکی بارش',
+            Thunderstorm: 'گرج چمک کے ساتھ بارش', Mist: 'دھند', Haze: 'دھند',
+            Fog: 'دھند', Smoke: 'دھواں آلود', Dust: 'گرد آلود'
+        };
+
+        // Sample rates only (same demo numbers as the dashboard), per 40 kg
+        const DEMO_RATES = {
+            'گندم': '3,900', 'کپاس': '8,500', 'مکئی': '2,400', 'گنا': '425'
+        };
+
+        /* ---------- Real AI answers (Vercel function /api/chat) ---------- */
+        const chatHistory = [];
+        let aiNoticeShown = false;
+        let weatherCache = { time: 0, data: null };
+
+        async function getWeatherCached() {
+            if (weatherCache.data && Date.now() - weatherCache.time < 10 * 60 * 1000) return weatherCache.data;
+            const c = await getWeatherNow();
+            if (c) weatherCache = { time: Date.now(), data: c };
+            return c;
+        }
+
+        function buildAppContext(scanName) {
+            const ctx = {};
+            try { ctx.crop = localStorage.getItem('selectedCrop') || ''; } catch (e) { /* ignore */ }
+            const c = weatherCache.data;
+            if (c) {
+                ctx.weather = Math.round(c.main.temp) + '°C, ' + c.weather[0].description + ', humidity ' + c.main.humidity + '%';
+            }
+            if (scanName) ctx.scan = scanName;
+            return ctx;
+        }
+
+        async function askAI(question, scanName) {
+            const messages = chatHistory.slice(-6).concat([{ role: 'user', content: question }]);
+            const res = await fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ messages: messages, context: buildAppContext(scanName) })
+            });
+            if (!res.ok) throw new Error('AI service returned ' + res.status);
+            const data = await res.json();
+            if (!data.reply) throw new Error('Empty AI reply');
+            chatHistory.push({ role: 'user', content: question });
+            chatHistory.push({ role: 'assistant', content: data.reply });
+            return data.reply;
+        }
+
+        async function getBestReply(q) {
+            if (q === 'leaf photo uploaded') return ruleReply(q);
+
+            let question = q;
+            let scanName = '';
+            if (q.indexOf('leaf-scan-result:') === 0) {
+                scanName = q.replace('leaf-scan-result:', '').trim();
+                if (scanName.indexOf('Not sure') === 0) return ruleReply(q);
+                question = 'میں نے پتے کی اسکین کی ہے، نتیجہ: ' + scanName + '۔ اس بیماری کے بارے میں مختصر مشورہ دیں۔';
+            }
+
+            try {
+                return await askAI(question, scanName);
+            } catch (err) {
+                console.warn('AI unavailable, using basic replies:', err);
+                let reply = await ruleReply(q);
+                if (!aiNoticeShown) {
+                    aiNoticeShown = true;
+                    reply = 'AI سروس ابھی دستیاب نہیں، بنیادی جواب دے رہا ہوں۔ ' + reply;
+                }
+                return reply;
+            }
+        }
+
+        // Warm up the weather in the background so the AI can use it as context
+        window.addEventListener('load', () => { getWeatherCached(); });
+
+        /* ---------- Basic (offline) replies, used if the AI is unreachable ---------- */
+        async function ruleReply(q) {
+            if (q.startsWith('leaf-scan-result:')) {
+                const disease = q.replace('leaf-scan-result:', '').trim();
+                if (disease.indexOf('Not sure') === 0) {
+                    return 'اسکین کا نتیجہ واضح نہیں تھا۔ ایک پتے کی صاف اور قریب سے تصویر دن کی روشنی میں لے کر دوبارہ اسکین کریں۔';
+                }
+                return `اسکین کا نتیجہ: ${disease}۔ علاج کی تفصیل اسکین والے صفحے پر موجود ہے۔ اسپرے سے پہلے اپنے مقامی زرعی افسر سے تصدیق ضرور کریں۔ مزید سوال پوچھیں۔`;
+            }
+
+            if (q === 'leaf photo uploaded') {
+                return 'تصویر مل گئی۔ بیماری کی تشخیص کے لیے "Scan a Leaf Photo" کا آپشن استعمال کریں۔';
+            }
+
+            const hasAny = (words) => words.some(w => q.indexOf(w) !== -1);
+
+            if (hasAny(['موسم', 'درجہ حرارت', 'گرمی', 'سردی', 'بارش'])) {
+                const c = await getWeatherNow();
+                if (!c) return 'موسم کا ڈیٹا ابھی نہیں مل سکا۔ انٹرنیٹ چیک کریں اور دوبارہ کوشش کریں۔';
+                const main = c.weather[0].main;
+                const desc = WX_UR[main] || c.weather[0].description;
+                return `اس وقت درجہ حرارت ${Math.round(c.main.temp)} ڈگری سینٹی گریڈ ہے، موسم ${desc} ہے اور نمی ${c.main.humidity} فیصد ہے۔`;
+            }
+
+            if (hasAny(['پانی', 'آبپاشی', 'آب پاشی', 'سیرابی'])) {
+                let advice = 'مٹی میں انگلی ڈال کر نمی چیک کریں، خشک ہو تو ہلکا پانی دیں۔';
+                const c = await getWeatherNow();
+                if (c) {
+                    const main = c.weather[0].main;
+                    const t = c.main.temp;
+                    if (['Rain', 'Drizzle', 'Thunderstorm'].indexOf(main) !== -1) {
+                        advice = 'اس وقت بارش ہو رہی ہے، آج پانی دینے کی ضرورت نہیں۔';
+                    } else if (t >= 35) {
+                        advice = `درجہ حرارت ${Math.round(t)} ڈگری ہے، پانی صبح سویرے یا شام کو دیں تاکہ بخارات سے ضائع نہ ہو۔`;
+                    }
+                }
+                return advice + ' (ابھی مٹی کا سینسر نہیں جڑا، یہ مشورہ موسم پر مبنی ہے۔)';
+            }
+
+            if (hasAny(['ریٹ', 'منڈی', 'قیمت', 'بھاؤ', 'بھاو', 'گندم', 'کپاس', 'مکئی', 'گنا', 'گنے'])) {
+                let crop = Object.keys(DEMO_RATES).find(k => q.indexOf(k) !== -1);
+                if (!crop && q.indexOf('گنے') !== -1) crop = 'گنا';
+                if (crop) {
+                    return `${crop} کا نمونے کا ریٹ ${DEMO_RATES[crop]} روپے فی 40 کلو ہے۔ یہ لائیو ریٹ نہیں، ڈیمو ڈیٹا ہے۔`;
+                }
+                return 'کس فصل کا ریٹ چاہیے؟ گندم، کپاس، مکئی یا گنا بولیں۔ (ریٹ ابھی ڈیمو ڈیٹا ہیں۔)';
+            }
+
+            return 'میں موسم، آبپاشی کے مشورے، منڈی کے ڈیمو ریٹ اور پتے کی بیماری کی اسکین میں مدد کر سکتا ہوں۔ ان میں سے کوئی سوال پوچھیں۔';
+        }
+
+        /* ---------- Speaking replies out loud ---------- */
+        function pickUrduVoice() {
+            if (!('speechSynthesis' in window)) return null;
+            const voices = window.speechSynthesis.getVoices();
+            return voices.find(v => v.lang && v.lang.toLowerCase().replace('_', '-').indexOf('ur') === 0) || null;
+        }
+
+        if ('speechSynthesis' in window) {
+            urduVoice = pickUrduVoice();
+            window.speechSynthesis.onvoiceschanged = () => { urduVoice = pickUrduVoice(); };
+        }
+
+        function speak(text, onDone) {
+            urduVoice = urduVoice || pickUrduVoice();
+            if (!urduVoice) {
+                if (!noUrduVoiceWarned) {
+                    noUrduVoiceWarned = true;
+                    addMessage('نوٹ: اس ڈیوائس پر اردو آواز انسٹال نہیں، اس لیے جواب صرف لکھا جا رہا ہے۔', 'bot');
+                }
+                if (onDone) onDone();
+                return;
+            }
+
+            window.speechSynthesis.cancel();
+            const u = new SpeechSynthesisUtterance(text);
+            u.voice = urduVoice;
+            u.lang = urduVoice.lang;
+            u.rate = 0.95;
+
+            let finished = false;
+            const done = () => {
+                if (finished) return;
+                finished = true;
+                speaking = false;
+                if (onDone) onDone();
+            };
+            u.onend = done;
+            u.onerror = done;
+
+            speaking = true;
+            window.speechSynthesis.speak(u);
+        }
+
+        function stopSpeaking() {
+            if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+            speaking = false;
+        }
+
+        async function handleReply(queryText, extraClass, opts) {
+            opts = opts || {};
+            setStatus("پروسیسنگ ہو رہی ہے...");
             showTyping();
 
-            setTimeout(() => {
-                removeTyping();
-                statusMsg.innerText = "لکھ کر یا بول کر اپنا سوال پوچھیں";
-                addMessage(generateReply(queryText), 'bot', extraClass);
-            }, 1100);
+            let reply;
+            try {
+                reply = await getBestReply(queryText);
+            } catch (err) {
+                console.error('Reply failed:', err);
+                reply = 'معذرت، کچھ مسئلہ آ گیا۔ براہ کرم دوبارہ کوشش کریں۔';
+            }
+
+            await new Promise(r => setTimeout(r, 400));
+            removeTyping();
+            setStatus(IDLE_STATUS);
+            addMessage(reply, 'bot', extraClass);
+
+            if (opts.speak) {
+                speak(reply, opts.onDone);
+            } else if (opts.onDone) {
+                opts.onDone();
+            }
         }
 
         function sendQuickQuery(queryText) {
             addMessage(queryText, 'user');
             handleReply(queryText);
+        }
+
+        /* ---------- Listening (real speech recognition) ---------- */
+        function stopListening() {
+            if (recognition) {
+                try { recognition.stop(); } catch (e) { /* already stopped */ }
+            }
+        }
+
+        function startListening(onText) {
+            if (!SpeechRec) {
+                setStatus('اس براؤزر میں وائس سپورٹ نہیں۔ براہ کرم Chrome استعمال کریں۔', '#EF9A9A');
+                return false;
+            }
+            if (isListening) return true;
+
+            stopSpeaking();
+            recognition = new SpeechRec();
+            recognition.lang = 'ur-PK';
+            recognition.interimResults = true;
+            recognition.continuous = false;
+            recognition.maxAlternatives = 1;
+
+            let finalText = '';
+            lastVoiceError = '';
+
+            recognition.onstart = () => {
+                isListening = true;
+                micBtn.classList.add('recording');
+                setStatus('سن رہا ہوں... اپنا سوال بولیں', 'var(--accent-green)');
+            };
+
+            recognition.onresult = (e) => {
+                let interim = '';
+                for (let i = e.resultIndex; i < e.results.length; i++) {
+                    const r = e.results[i];
+                    if (r.isFinal) finalText += r[0].transcript;
+                    else interim += r[0].transcript;
+                }
+                if (interim) setStatus(interim, 'var(--accent-green)');
+            };
+
+            recognition.onerror = (e) => {
+                lastVoiceError = e.error;
+                const msgs = {
+                    'not-allowed': 'مائیک کی اجازت نہیں ملی۔ براؤزر میں مائیک Allow کریں۔',
+                    'service-not-allowed': 'مائیک کی اجازت نہیں ملی۔ براؤزر میں مائیک Allow کریں۔',
+                    'no-speech': 'کوئی آواز نہیں آئی، دوبارہ بولیں۔',
+                    'audio-capture': 'مائیک نہیں مل رہا۔',
+                    'network': 'وائس سروس کے لیے انٹرنیٹ چاہیے۔',
+                    'language-not-supported': 'اس براؤزر میں اردو وائس سپورٹ نہیں۔'
+                };
+                setStatus(msgs[e.error] || ('وائس میں مسئلہ: ' + e.error), '#EF9A9A');
+            };
+
+            recognition.onend = () => {
+                isListening = false;
+                micBtn.classList.remove('recording');
+                const text = finalText.trim();
+
+                if (text) {
+                    setStatus(IDLE_STATUS);
+                    onText(text);
+                    return;
+                }
+
+                // Nothing heard: in live mode keep listening, unless the mic is blocked
+                const blocked = ['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].indexOf(lastVoiceError) !== -1;
+                if (liveActive && !blocked) {
+                    setTimeout(liveListen, 400);
+                } else if (!lastVoiceError) {
+                    setStatus(IDLE_STATUS);
+                }
+            };
+
+            try {
+                recognition.start();
+            } catch (err) {
+                console.warn('Could not start recognition:', err);
+                return false;
+            }
+            return true;
+        }
+
+        function handleSpokenQuery(text) {
+            addMessage(text, 'user');
+            handleReply(text, null, {
+                speak: true,
+                onDone: () => { if (liveActive) setTimeout(liveListen, 300); }
+            });
+        }
+
+        function liveListen() {
+            if (!liveActive || liveMuted || speaking || isListening) return;
+            startListening(handleSpokenQuery);
         }
 
         /* ---------- Text input bar ---------- */
@@ -866,23 +1186,13 @@
             }
         });
 
-        /* ---------- Mic button (short voice capture, inline) ---------- */
+        /* ---------- Mic button: tap to speak, tap again to stop ---------- */
         micBtn.addEventListener('click', () => {
-            isListening = !isListening;
-
             if (isListening) {
-                micBtn.classList.add('recording');
-                statusMsg.innerText = "سن رہا ہوں... اپنا سوال بولیں";
-                statusMsg.style.color = "var(--accent-green)";
-            } else {
-                micBtn.classList.remove('recording');
-                statusMsg.style.color = "var(--text-muted)";
-
-                // Simulate a captured voice query
-                const simulatedQuery = 'کیا آج فصل کو پانی دینا چاہیے؟';
-                addMessage(simulatedQuery, 'user');
-                handleReply(simulatedQuery);
+                stopListening();
+                return;
             }
+            startListening(handleSpokenQuery);
         });
 
         /* ---------- Plus / attachment menu ---------- */
@@ -904,13 +1214,11 @@
             } else if (type === 'gallery') {
                 document.getElementById('galleryFileInput').click();
             } else if (type === 'location') {
-                addMessage('📍 Field location shared: Field A (Sahiwal)', 'user');
-                handleReply('location shared');
+                addMessage('فیلڈ لوکیشن شیئر کرنے کی سہولت جلد آ رہی ہے۔', 'bot');
             }
         }
 
-        // Real gallery pick: read the photo the user actually chose and show
-        // it as its own bubble, instead of a placeholder text line.
+        // Real gallery pick: show the photo the user actually chose as a bubble
         function handleGalleryFileChosen(event) {
             const file = event.target.files[0];
             if (!file) return;
@@ -923,7 +1231,7 @@
             event.target.value = ''; // lets the same file be picked again later
         }
 
-        /* ---------- Live Assistant Mode: Gemini-style bottom bar (page stays accessible) ---------- */
+        /* ---------- Live Assistant Mode: hands-free listen -> answer -> speak loop ---------- */
         const normalBar = document.getElementById('normalBar');
         const liveBar = document.getElementById('liveBar');
         const liveSubtitle = document.getElementById('liveSubtitle');
@@ -935,23 +1243,29 @@
         const liveCamPreview = document.getElementById('liveCamPreview');
         const liveCamVideo = document.getElementById('liveCamVideo');
 
-        let liveMuted = false;
         let camStream = null;
 
         function openLiveBar() {
             normalBar.style.display = 'none';
             liveBar.classList.add('open');
             liveSubtitle.style.display = 'block';
-            liveSubtitle.innerText = "سن رہا ہوں...";
-            liveSubtitle.style.color = "var(--accent-green)";
+            liveActive = true;
+            liveMuted = false;
+            liveMicBtn.classList.remove('muted');
+            setStatus('سن رہا ہوں...', 'var(--accent-green)');
+            liveListen();
         }
 
         function closeLiveBar() {
+            liveActive = false;
+            stopListening();
+            stopSpeaking();
             liveBar.classList.remove('open');
             normalBar.style.display = 'flex';
             liveSubtitle.style.display = 'none';
             stopCamera();
-            addMessage('لائیو سیشن ختم ہوگیا۔ خلاصہ: فصل کو پانی، موسم اور گندم کے ریٹ پر بات ہوئی۔', 'bot');
+            setStatus(IDLE_STATUS);
+            addMessage('لائیو سیشن ختم ہوگیا۔', 'bot');
         }
 
         openLiveBtn.addEventListener('click', openLiveBar);
@@ -962,11 +1276,13 @@
             liveMuted = !liveMuted;
             liveMicBtn.classList.toggle('muted', liveMuted);
             if (liveMuted) {
-                liveSubtitle.innerText = "مائیک بند ہے — دوبارہ کلک کریں";
-                liveSubtitle.style.color = "#EF9A9A";
+                stopListening();
+                liveSubtitle.innerText = 'مائیک بند ہے — دوبارہ کلک کریں';
+                liveSubtitle.style.color = '#EF9A9A';
             } else {
-                liveSubtitle.innerText = "سن رہا ہوں...";
-                liveSubtitle.style.color = "var(--accent-green)";
+                liveSubtitle.innerText = 'سن رہا ہوں...';
+                liveSubtitle.style.color = 'var(--accent-green)';
+                liveListen();
             }
         });
 
@@ -978,9 +1294,7 @@
                 liveCamPreview.style.display = 'block';
                 liveCamBtn.classList.add('active');
             } catch (err) {
-                // Camera not available in this environment (e.g. permissions denied) — demo fallback
-                liveCamBtn.classList.add('active');
-                liveSubtitle.innerText = "کیمرہ دستیاب نہیں — ڈیمو موڈ";
+                liveSubtitle.innerText = 'کیمرہ دستیاب نہیں یا اجازت نہیں ملی';
                 liveSubtitle.style.display = 'block';
             }
         }
@@ -1011,8 +1325,6 @@
                 if (imageData) {
                     addImageMessage(imageData, 'user');
                 } else {
-                    // Fallback for the rare case the photo didn't make it over
-                    // (e.g. storage quota) — the disease result still arrives.
                     addMessage('📷 Leaf photo scanned for analysis', 'user');
                 }
 
@@ -1027,6 +1339,14 @@
 
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') closeImageLightbox();
+        });
+
+        // Stop the mic, camera and voice if the user leaves the page
+        window.addEventListener('pagehide', () => {
+            liveActive = false;
+            stopListening();
+            stopSpeaking();
+            stopCamera();
         });
 
         // Init
