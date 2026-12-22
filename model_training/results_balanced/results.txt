@@ -1,0 +1,59 @@
+DATA SPLIT (stratified, seed 42)
+  train      : 10009 images (70.0%)
+  validation : 2145 images (15.0%)
+  test       : 2144 images (15.0%)
+  classes    : 21
+
+Best epoch (chosen by validation accuracy): 8
+Training time: 41.2 minutes
+
+ACCURACY (no augmentation, final model)
+  Train      : 93.56%   loss 0.1743
+  Validation : 90.07%   loss 0.3001
+  Test       : 91.09%   loss 0.2729
+
+GAPS (percentage points)
+  Train - Validation : +3.49
+  Validation - Test  : -1.02
+  Train - Test       : +2.46
+
+TEST SET DETAILS
+  Macro F1                      : 0.892
+  Right crop picked             : 98.97%
+  Right disease (given right crop): 92.04%
+
+PER-CLASS TEST RESULTS
+class                           images  precision   recall     F1
+Cotton_Bacterial_Blight             37      0.854    0.946  0.897
+Cotton_Curl_Virus                   64      0.912    0.969  0.939
+Cotton_Healthy                      38      0.900    0.947  0.923
+Cotton_Herbicide_Damage             42      1.000    0.976  0.988
+Cotton_Leaf_Hopper_Jassids          33      0.778    0.848  0.812
+Cotton_Leaf_Redding                 86      1.000    0.721  0.838
+Cotton_Leaf_Variegation             18      0.621    1.000  0.766
+Maize_Blight                       171      0.846    0.901  0.873
+Maize_Common_Rust                  196      0.964    0.954  0.959
+Maize_Gray_Leaf_Spot                86      0.768    0.733  0.750
+Maize_Healthy                      175      1.000    0.989  0.994
+Sugarcane_Healthy                   79      0.893    0.848  0.870
+Sugarcane_Mosaic                    70      0.829    0.900  0.863
+Sugarcane_Red_Rot                   77      0.969    0.818  0.887
+Sugarcane_Rust                      77      0.822    0.961  0.886
+Sugarcane_Yellow                    75      0.870    0.893  0.882
+Wheat_Brown_Rust                   189      0.931    0.926  0.928
+Wheat_Healthy                      229      0.921    0.965  0.942
+Wheat_Loose_Smut                   139      0.957    0.950  0.953
+Wheat_Septoria                      53      0.800    0.906  0.850
+Wheat_Yellow_Rust                  210      0.984    0.876  0.927
+
+MOST COMMON TEST MISTAKES (true -> predicted)
+  Maize_Gray_Leaf_Spot -> Maize_Blight : 20
+  Maize_Blight -> Maize_Gray_Leaf_Spot : 14
+  Wheat_Yellow_Rust -> Wheat_Septoria : 10
+  Sugarcane_Red_Rot -> Sugarcane_Rust : 10
+  Wheat_Yellow_Rust -> Wheat_Healthy : 7
+  Sugarcane_Healthy -> Sugarcane_Mosaic : 7
+  Cotton_Leaf_Redding -> Cotton_Leaf_Variegation : 7
+  Wheat_Yellow_Rust -> Wheat_Brown_Rust : 6
+  Cotton_Leaf_Redding -> Cotton_Leaf_Hopper_Jassids : 6
+  Cotton_Leaf_Redding -> Cotton_Bacterial_Blight : 6
